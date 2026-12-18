@@ -47,11 +47,20 @@ const OUTPUT_DIR = process.env.OPPI_OUTPUT_DIR || "/tmp/oppi-output";
 const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
 
-export function systemPrompt(cwd: string, contextFiles: { path: string; content: string }[] = []): string {
+export function systemPrompt(
+	cwd: string,
+	contextFiles: { path: string; content: string }[] = [],
+	activeTools?: string[],
+): string {
+	const core = new Set(["bash", "read", "edit", "write"]);
+	const extras = (activeTools ?? []).filter((t) => !core.has(t));
+	const toolHeader = extras.length
+		? `Tools: bash, read, edit, write (plus ${extras.join(", ")}).`
+		: "Tools: bash, read, edit, write.";
 	const parts = [
 		`You are oppi, an autonomous coding agent working in a terminal. No one will answer questions: work until the task is fully done, verify the result, then reply with a short summary.
 
-Tools: bash, read, edit, write.
+${toolHeader}
 - bash: each call runs in a fresh shell in ${cwd} (cd does not carry over). A command is stopped after ${DEFAULT_TIMEOUT_S}s unless you pass a larger timeout (seconds). Output over ${MAX_OUTPUT_CHARS} chars keeps its start and end; the full output is saved to a file.
 - Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.
 - read: view a file (offset/limit for long ones) or an image.
@@ -277,36 +286,48 @@ interface TextEdit {
 	newText: string;
 }
 
-function buildCompactDiff(oldText: string, newText: string): string {
-	const a = oldText.split("\n");
-	const b = newText.split("\n");
-	const out: string[] = [];
-	let prefix = 0;
-	while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
-	let suffix = 0;
-	while (
-		suffix < a.length - prefix &&
-		suffix < b.length - prefix &&
-		a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-	) {
-		suffix++;
+function lineNumberAt(text: string, offset: number): number {
+	let line = 1;
+	for (let i = 0; i < offset; i++) if (text.charCodeAt(i) === 10) line++;
+	return line;
+}
+
+function formatEditHunks(
+	contentLines: string[],
+	matches: { start: number; oldNorm: string; newNorm: string }[],
+	content: string,
+): string {
+	const hunks: string[] = [];
+	let delta = 0;
+	for (const m of matches) {
+		const startLine = lineNumberAt(content, m.start);
+		const oldLines = m.oldNorm.split("\n");
+		const newLines = m.newNorm.split("\n");
+		let prefix = 0;
+		while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix++;
+		let suffix = 0;
+		while (
+			suffix < oldLines.length - prefix &&
+			suffix < newLines.length - prefix &&
+			oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+		) {
+			suffix++;
+		}
+		const oldStartIdx = startLine - 1 + prefix;
+		const oldChanged = oldLines.slice(prefix, oldLines.length - suffix);
+		const newChanged = newLines.slice(prefix, newLines.length - suffix);
+		const lines: string[] = [];
+		if (oldStartIdx > 0) lines.push(` ${oldStartIdx} ${contentLines[oldStartIdx - 1]}`);
+		for (let i = 0; i < oldChanged.length; i++) lines.push(`-${oldStartIdx + 1 + i} ${oldChanged[i]}`);
+		for (let i = 0; i < newChanged.length; i++) lines.push(`+${oldStartIdx + 1 + delta + i} ${newChanged[i]}`);
+		const afterIdx = oldStartIdx + oldChanged.length;
+		if (afterIdx < contentLines.length && (oldChanged.length > 0 || newChanged.length > 0)) {
+			lines.push(` ${afterIdx + 1} ${contentLines[afterIdx]}`);
+		}
+		delta += newChanged.length - oldChanged.length;
+		hunks.push(lines.join("\n"));
 	}
-	const start = Math.max(0, prefix - 1);
-	const aEnd = Math.min(a.length, a.length - suffix + 1);
-	const bEnd = Math.min(b.length, b.length - suffix + 1);
-	for (let i = start; i < prefix; i++) out.push(` ${i + 1} ${a[i]}`);
-	const maxMid = Math.max(a.length - suffix - prefix, b.length - suffix - prefix);
-	for (let i = 0; i < maxMid; i++) {
-		const ai = prefix + i;
-		const bi = prefix + i;
-		if (ai < a.length - suffix) out.push(`-${ai + 1} ${a[ai]}`);
-		if (bi < b.length - suffix) out.push(`+${bi + 1} ${b[bi]}`);
-	}
-	for (let i = 0; i < Math.min(1, aEnd - (a.length - suffix)); i++) {
-		const ai = a.length - suffix + i;
-		if (ai < a.length && a.length - suffix + i < bEnd + (a.length - b.length)) out.push(` ${ai + 1} ${a[ai]}`);
-	}
-	return out.join("\n");
+	return hunks.join("\n...\n");
 }
 
 function applyExactEdits(filePath: string, rawEdits: TextEdit[]): { diff: string; count: number } {
@@ -329,7 +350,7 @@ function applyExactEdits(filePath: string, rawEdits: TextEdit[]): { diff: string
 		if (second !== -1) {
 			throw new Error(`edit: edits[${i}].oldText matched more than once in ${filePath}; include more surrounding context.`);
 		}
-		return { start: first, end: first + oldNorm.length, newText: newNorm, index: i };
+		return { start: first, end: first + oldNorm.length, oldNorm, newNorm, index: i };
 	});
 
 	normalized.sort((x, y) => x.start - y.start);
@@ -342,13 +363,13 @@ function applyExactEdits(filePath: string, rawEdits: TextEdit[]): { diff: string
 	let updated = content;
 	for (let i = normalized.length - 1; i >= 0; i--) {
 		const m = normalized[i];
-		updated = updated.slice(0, m.start) + m.newText + updated.slice(m.end);
+		updated = updated.slice(0, m.start) + m.newNorm + updated.slice(m.end);
 	}
 	if (updated === content) {
 		throw new Error(`edit: no changes produced in ${filePath}.`);
 	}
 
-	const diff = buildCompactDiff(content, updated);
+	const diff = formatEditHunks(content.split("\n"), normalized, content);
 	const serialized = (hasBom ? "\uFEFF" : "") + (usesCrlf ? updated.replace(/\n/g, "\r\n") : updated);
 	const tmp = `${filePath}.oppi-tmp-${process.pid}`;
 	writeFileSync(tmp, serialized, "utf8");
@@ -557,6 +578,13 @@ export default function oppiOmp(pi: ExtensionAPI) {
 	pi.registerTool(writeTool(cwd) as any);
 	pi.on("before_agent_start", (event: any, ctx: any) => {
 		const options = event.systemPromptOptions ?? {};
-		return { systemPrompt: systemPrompt((options.cwd ?? ctx?.cwd ?? cwd).replace(/\\/g, "/"), options.contextFiles ?? []) };
+		const activeTools = typeof (pi as any).getActiveTools === "function" ? (pi as any).getActiveTools() : undefined;
+		return {
+			systemPrompt: systemPrompt(
+				(options.cwd ?? ctx?.cwd ?? cwd).replace(/\\/g, "/"),
+				options.contextFiles ?? [],
+				activeTools,
+			),
+		};
 	});
 }

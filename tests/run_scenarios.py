@@ -80,7 +80,7 @@ def make_scenarios(wd: Path, port1: int, port2: int) -> dict:
                 {"content": "done"},
             ],
             post=f"cat {wd}/m.py",
-            check=lambda r: "return a + b" in r["post"] and "return a * b" in r["post"] and "-2     return a - b" in r["results"][0] and "+6     return a * b" in r["results"][0],
+            check=lambda r: "return a + b" in r["post"] and "return a * b" in r["post"] and "-2     return a - b" in r["results"][0] and "+6     return a * b" in r["results"][0] and "-3 " not in r["results"][0] and "-4 " not in r["results"][0],
         ),
         "aliases": dict(
             setup=f"printf 'x = 1\\n' > {wd}/a.py",
