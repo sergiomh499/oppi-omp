@@ -1,0 +1,20 @@
+{
+  "name": "@sergiomh499/oppi-omp",
+  "version": "0.1.0",
+  "description": "huggingface/oppi adapted for Oh My Pi (omp) with working exact-text multi-edit, argument aliases, explicit missing-arg errors, and minimal write tool schema.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sergiomh499/oppi-omp.git"
+  },
+  "keywords": ["omp", "oh-my-pi", "pi-extension", "oppi", "coding-agent"],
+  "files": ["extension/oppi-omp.ts", "README.md", "LICENSE"],
+  "pi": {
+    "extensions": ["./extension/oppi-omp.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}
